@@ -58,9 +58,6 @@ def montar_headers(access_token=None):
     return headers
 
 
-# --------------------------
-
-
 def obter_token_via_navegador():
     """
     Abre a Área do Servidor em navegador headless para gerar o recaptchaToken
@@ -82,34 +79,63 @@ def obter_token_via_navegador():
                 "Chrome/131.0.0.0 Safari/537.36"
             ),
             locale="pt-BR",
+            viewport={"width": 1366, "height": 768},
         )
         page = context.new_page()
 
-        page.goto(PORTAL_URL, wait_until="networkidle", timeout=60000)
+        # Loga requisições para a API caso precise depurar
+        page.on(
+            "response",
+            lambda r: print(f"[AUTH-NET] {r.request.method} {r.url} -> {r.status}")
+            if "/api/" in r.url
+            else None,
+        )
 
-        # Localiza o campo de senha e o campo de login visível anterior a ele
+        page.goto(PORTAL_URL, wait_until="networkidle", timeout=60000)
+        print(f"[AUTH] Página carregada: {page.url}")
+
         campo_senha = page.locator('input[type="password"]').first
         campo_senha.wait_for(state="visible", timeout=30000)
 
-        campo_login = page.locator(
-            'input:not([type="password"]):not([type="hidden"])'
-        ).first
+        # Busca o formulário pai da senha para não confundir com barra de busca do topo
+        formulario = campo_senha.locator("xpath=ancestor::form[1]")
+        if formulario.count() > 0:
+            campo_login = formulario.locator(
+                'input:not([type="password"]):not([type="hidden"]):not([type="checkbox"])'
+            ).first
+            botao_entrar = formulario.locator('button[type="submit"], button').last
+        else:
+            # Fallback: pega o input visível imediatamente anterior ao campo de senha
+            campo_login = campo_senha.locator(
+                'xpath=preceding::input[not(@type="hidden") and not(@type="password")][1]'
+            )
+            botao_entrar = campo_senha.locator("xpath=following::button[1]")
 
+        campo_login.click()
         campo_login.fill(PCPE_LOGIN)
+
+        campo_senha.click()
         campo_senha.fill(PCPE_SENHA)
 
-        # Aguarda um breve instante para o script do reCAPTCHA v3 inicializar
-        page.wait_for_timeout(1500)
+        # Aguarda o reCAPTCHA v3 carregar e avaliar a interação
+        page.wait_for_timeout(2000)
 
-        with page.expect_response(
-            lambda r: "/api/public/login" in r.url and r.request.method == "POST",
-            timeout=30000,
-        ) as response_info:
-            botao_entrar = page.locator('button[type="submit"]').first
-            if botao_entrar.count() > 0:
-                botao_entrar.click()
-            else:
-                campo_senha.press("Enter")
+        try:
+            with page.expect_response(
+                lambda r: "/login" in r.url and r.request.method == "POST",
+                timeout=30000,
+            ) as response_info:
+                if botao_entrar.count() > 0:
+                    print(f"[AUTH] Clicando no botão: {botao_entrar.inner_text()!r}")
+                    botao_entrar.click()
+                else:
+                    campo_senha.press("Enter")
+        except Exception:
+            # Salva print da tela em caso de falha para depuração no Actions
+            page.screenshot(path=str(DOWNLOAD_DIR / "erro_login.png"))
+            print("[AUTH] Screenshot salvo em downloads/erro_login.png")
+            browser.close()
+            raise
 
         resp = response_info.value
         print(f"[AUTH] Resposta do login: HTTP {resp.status}")
@@ -126,13 +152,12 @@ def obter_token_via_navegador():
         browser.close()
 
         if not access_token:
-            raise RuntimeError("Login retornou 200, mas 'accessToken' não veio na resposta.")
+            raise RuntimeError(
+                "Login retornou 200, mas 'accessToken' não veio na resposta."
+            )
 
         print("[AUTH] Token de acesso obtido com sucesso.")
         return access_token
-
-
-# --------------------------
 
 
 def carregar_estado():
