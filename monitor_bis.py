@@ -7,6 +7,7 @@ from pathlib import Path
 
 import requests
 import PyPDF2
+from playwright.sync_api import sync_playwright
 
 # --------------------------
 # Configuração via Secrets
@@ -23,11 +24,12 @@ PALAVRAS_CHAVE = [
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-# Opcional: caso a API exija token Bearer para baixar arquivos com areaPrivada=true
-PCPE_TOKEN = os.getenv("PCPE_TOKEN", "").strip()
+PCPE_LOGIN = os.getenv("PCPE_LOGIN", "").strip()
+PCPE_SENHA = os.getenv("PCPE_SENHA", "").strip()
 
 REQUEST_TIMEOUT = 25
 
+PORTAL_URL = "https://www.pc.pe.gov.br/areaservidor"
 BASE_API_URL = "https://www.pc.pe.gov.br/core"
 ARVORE_URL = f"{BASE_API_URL}/api/public/documentos/arvore"
 
@@ -40,7 +42,7 @@ DOWNLOAD_DIR = BASE_DIR / "downloads"
 DOWNLOAD_DIR.mkdir(exist_ok=True)
 
 
-def montar_headers():
+def montar_headers(access_token=None):
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -49,12 +51,85 @@ def montar_headers():
         ),
         "Accept": "application/json, application/pdf, */*",
         "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Referer": "https://www.pc.pe.gov.br/areaservidor",
+        "Referer": PORTAL_URL,
     }
-    if PCPE_TOKEN:
-        token = PCPE_TOKEN.removeprefix("Bearer ").strip()
-        headers["Authorization"] = f"Bearer {token}"
+    if access_token:
+        headers["Authorization"] = f"Bearer {access_token}"
     return headers
+
+
+# --------------------------
+
+
+def obter_token_via_navegador():
+    """
+    Abre a Área do Servidor em navegador headless para gerar o recaptchaToken
+    automaticamente, realiza o login e captura o accessToken da API.
+    """
+    if not PCPE_LOGIN or not PCPE_SENHA:
+        raise RuntimeError(
+            "Secrets PCPE_LOGIN e PCPE_SENHA não estão configurados no GitHub."
+        )
+
+    print("[AUTH] Iniciando navegador headless para autenticar na PC-PE...")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            locale="pt-BR",
+        )
+        page = context.new_page()
+
+        page.goto(PORTAL_URL, wait_until="networkidle", timeout=60000)
+
+        # Localiza o campo de senha e o campo de login visível anterior a ele
+        campo_senha = page.locator('input[type="password"]').first
+        campo_senha.wait_for(state="visible", timeout=30000)
+
+        campo_login = page.locator(
+            'input:not([type="password"]):not([type="hidden"])'
+        ).first
+
+        campo_login.fill(PCPE_LOGIN)
+        campo_senha.fill(PCPE_SENHA)
+
+        # Aguarda um breve instante para o script do reCAPTCHA v3 inicializar
+        page.wait_for_timeout(1500)
+
+        with page.expect_response(
+            lambda r: "/api/public/login" in r.url and r.request.method == "POST",
+            timeout=30000,
+        ) as response_info:
+            botao_entrar = page.locator('button[type="submit"]').first
+            if botao_entrar.count() > 0:
+                botao_entrar.click()
+            else:
+                campo_senha.press("Enter")
+
+        resp = response_info.value
+        print(f"[AUTH] Resposta do login: HTTP {resp.status}")
+
+        if resp.status != 200:
+            corpo = resp.text()
+            browser.close()
+            raise RuntimeError(
+                f"Falha no login (HTTP {resp.status}): {corpo[:200]}"
+            )
+
+        dados = resp.json()
+        access_token = dados.get("accessToken")
+        browser.close()
+
+        if not access_token:
+            raise RuntimeError("Login retornou 200, mas 'accessToken' não veio na resposta.")
+
+        print("[AUTH] Token de acesso obtido com sucesso.")
+        return access_token
 
 
 # --------------------------
@@ -148,11 +223,11 @@ def enviar_documento(path):
 # --------------------------
 
 
-def obter_arvore():
+def obter_arvore(access_token):
     print(f"[API] Consultando árvore de documentos: {ARVORE_URL}")
     r = requests.get(
         ARVORE_URL,
-        headers=montar_headers(),
+        headers=montar_headers(access_token),
         timeout=REQUEST_TIMEOUT
     )
     print(f"[API] status={r.status_code} | bytes={len(r.content)}")
@@ -161,12 +236,6 @@ def obter_arvore():
 
 
 def extrair_numero_boletim(label):
-    """
-    Extrai o número inteiro de rótulos como:
-    - 'BIS nº 090, de 18/set/2026' -> 90
-    - 'BISE-Especial nº 012, de 22/set/2026' -> 12
-    - 'BIS-Especial nº 011, de 21/ago/2026' -> 11
-    """
     match = re.search(r"n[º°o]\s*0*(\d+)", label, flags=re.IGNORECASE)
     if match:
         return int(match.group(1))
@@ -174,10 +243,6 @@ def extrair_numero_boletim(label):
 
 
 def localizar_documentos_do_ano(arvore, ano):
-    """
-    Navega na árvore procurando a pasta do ano (ex: '2026')
-    e separa os documentos das subpastas BIS e BISE.
-    """
     bis_lista = []
     bise_lista = []
 
@@ -231,13 +296,13 @@ def localizar_documentos_do_ano(arvore, ano):
 # --------------------------
 
 
-def baixar_pdf_valido(url, destino):
+def baixar_pdf_valido(url, destino, access_token):
     print(f"[DOWNLOAD] Baixando: {url}")
 
     try:
         r = requests.get(
             url,
-            headers=montar_headers(),
+            headers=montar_headers(access_token),
             timeout=REQUEST_TIMEOUT,
             allow_redirects=True
         )
@@ -248,12 +313,11 @@ def baixar_pdf_valido(url, destino):
         print(
             f"[DEBUG] status={r.status_code} | "
             f"type={content_type} | "
-            f"bytes={len(r.content)} | "
-            f"inicio={r.content[:80]!r}"
+            f"bytes={len(r.content)}"
         )
 
         if r.status_code != 200 or assinatura != b"%PDF-":
-            print(f"[AVISO] Falha ou resposta não-PDF em {url}")
+            print(f"[AVISO] Falha ou resposta não-PDF em {url}: {r.content[:120]!r}")
             return False
 
         destino.write_bytes(r.content)
@@ -286,7 +350,7 @@ def procurar_palavras(texto):
 # --------------------------
 
 
-def processar_lista(docs, chave_estado, prefixo_arquivo, tipo_label, estado, lista_relatorio):
+def processar_lista(docs, chave_estado, prefixo_arquivo, tipo_label, estado, lista_relatorio, access_token):
     ultimo_lido = estado[chave_estado]
     novos = [d for d in docs if d["numero"] > ultimo_lido]
 
@@ -297,7 +361,7 @@ def processar_lista(docs, chave_estado, prefixo_arquivo, tipo_label, estado, lis
         nome_arquivo = f"{prefixo_arquivo}_{num:03d}_{ANO}.pdf"
         path = DOWNLOAD_DIR / nome_arquivo
 
-        ok = baixar_pdf_valido(doc["url"], path)
+        ok = baixar_pdf_valido(doc["url"], path, access_token)
         if not ok:
             lista_relatorio.append({
                 "nome": doc["label"],
@@ -306,7 +370,6 @@ def processar_lista(docs, chave_estado, prefixo_arquivo, tipo_label, estado, lis
                 "palavras": [],
                 "path": None
             })
-            # Interrompe para não pular boletins caso o token tenha expirado ou haja bloqueio
             break
 
         texto = extrair_texto(path)
@@ -412,7 +475,9 @@ def main():
         "bis_especial": []
     }
 
-    arvore = obter_arvore()
+    access_token = obter_token_via_navegador()
+
+    arvore = obter_arvore(access_token)
     bis_docs, bise_docs = localizar_documentos_do_ano(arvore, ANO)
 
     processar_lista(
@@ -421,7 +486,8 @@ def main():
         "bisServ",
         "BIS",
         estado,
-        relatorio["bis"]
+        relatorio["bis"],
+        access_token
     )
 
     processar_lista(
@@ -430,7 +496,8 @@ def main():
         "bisEspecial",
         "BIS ESPECIAL",
         estado,
-        relatorio["bis_especial"]
+        relatorio["bis_especial"],
+        access_token
     )
 
     salvar_estado(estado)
