@@ -33,7 +33,13 @@ DOWNLOAD_DIR = BASE_DIR / "downloads"
 DOWNLOAD_DIR.mkdir(exist_ok=True)
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0"
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/pdf,application/xhtml+xml,text/html;q=0.9,*/*;q=0.8",
+    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
 # --------------------------
@@ -162,75 +168,41 @@ def url_bis_especial(numero):
 # --------------------------
 
 
-def existe(url):
+def baixar_pdf_valido(url, destino):
+    """Baixa a URL e valida se o retorno é realmente um arquivo PDF."""
+    print(f"[DOWNLOAD] verificando e baixando: {url}")
+
     try:
-        r = requests.head(
+        r = requests.get(
             url,
             headers=HEADERS,
             timeout=REQUEST_TIMEOUT,
             allow_redirects=True
         )
 
-        print(f"[HEAD] {url} -> {r.status_code}")
+        content_type = r.headers.get("Content-Type", "").lower()
+        tamanho = len(r.content)
+        assinatura = r.content[:5]
 
-        if r.status_code == 200:
-            return True
+        print(
+            f"[DEBUG] status={r.status_code} | "
+            f"type={content_type} | "
+            f"bytes={tamanho} | "
+            f"inicio={r.content[:120]!r}"
+        )
 
         if r.status_code == 404:
             return False
 
-    except requests.RequestException as e:
-        print(f"[HEAD] erro em {url}: {e}")
+        if r.status_code != 200 or assinatura != b"%PDF-":
+            print(f"[AVISO] Resposta não é um PDF válido: {url}")
+            return False
 
-    try:
-        with requests.get(
-            url,
-            headers=HEADERS,
-            timeout=REQUEST_TIMEOUT,
-            stream=True
-        ) as r:
-            print(f"[GET] {url} -> {r.status_code}")
-            return r.status_code == 200
-
-    except requests.RequestException as e:
-        print(f"[GET] erro em {url}: {e}")
-        return False
-
-
-# --------------------------
-
-
-def baixar(url, destino):
-    print(f"[DOWNLOAD] tentando baixar: {url}")
-
-    try:
-        with requests.get(
-            url,
-            headers=HEADERS,
-            timeout=REQUEST_TIMEOUT,
-            stream=True
-        ) as r:
-            if r.status_code != 200:
-                print(
-                    f"[Download] falha {url} "
-                    f"HTTP {r.status_code}"
-                )
-                return False
-
-            with open(destino, "wb") as f:
-                for chunk in r.iter_content(
-                    chunk_size=8192
-                ):
-                    if chunk:
-                        f.write(chunk)
-
+        destino.write_bytes(r.content)
         return True
 
     except requests.RequestException as e:
-        print(
-            f"[Download] erro ao baixar "
-            f"{url}: {e}"
-        )
+        print(f"[DOWNLOAD] erro de rede ao baixar {url}: {e}")
         return False
 
 
@@ -252,7 +224,7 @@ def extrair_texto(pdf):
             f"[PDF] erro ao extrair texto "
             f"de {pdf}: {e}"
         )
-        return ""
+        return None
 
     return texto.upper()
 
@@ -275,37 +247,21 @@ def processar_bis(estado, relatorio):
 
     while True:
         url = url_bis(numero)
-
-        if not existe(url):
-            print(
-                f"[BIS] não encontrado: "
-                f"{numero:03d}"
-            )
-
-            relatorio[
-                "proximo_bis_nao_encontrado"
-            ] = (
-                f"bisServ{numero:03d}_{ANO}.pdf"
-            )
-
-            break
-
-        nome = (
-            f"bisServ{numero:03d}_{ANO}.pdf"
-        )
-
+        nome = f"bisServ{numero:03d}_{ANO}.pdf"
         path = DOWNLOAD_DIR / nome
 
-        print(f"[BIS] baixando {nome}")
+        if not baixar_pdf_valido(url, path):
+            print(f"[BIS] encerrando busca no {numero:03d}")
+            relatorio["proximo_bis_nao_encontrado"] = nome
+            break
 
-        ok = baixar(url, path)
+        texto = extrair_texto(path)
 
-        if not ok:
+        if texto is None:
             print(
-                f"[BIS] falha no download: "
-                f"{nome}"
+                f"[BIS] PDF ilegível ou corrompido: {nome}. "
+                "Interrompendo sem avançar estado."
             )
-
             relatorio["bis"].append({
                 "nome": nome,
                 "tipo": "BIS",
@@ -313,10 +269,8 @@ def processar_bis(estado, relatorio):
                 "palavras": [],
                 "path": None
             })
-
             break
 
-        texto = extrair_texto(path)
         palavras = procurar_palavras(texto)
 
         relatorio["bis"].append({
@@ -332,45 +286,25 @@ def processar_bis(estado, relatorio):
 
 
 def processar_bis_especial(estado, relatorio):
-    numero = (
-        estado["ULTIMO_BIS_ESPECIAL"] + 1
-    )
+    numero = estado["ULTIMO_BIS_ESPECIAL"] + 1
 
     while True:
         url = url_bis_especial(numero)
-
-        if not existe(url):
-            print(
-                "[BIS ESPECIAL] não encontrado: "
-                f"{numero:02d}"
-            )
-
-            relatorio[
-                "proximo_bis_especial_nao_encontrado"
-            ] = (
-                f"bisE{ANO}.{numero:02d}.pdf"
-            )
-
-            break
-
-        nome = (
-            f"bisE{ANO}.{numero:02d}.pdf"
-        )
-
+        nome = f"bisE{ANO}.{numero:02d}.pdf"
         path = DOWNLOAD_DIR / nome
 
-        print(
-            f"[BIS ESPECIAL] baixando {nome}"
-        )
+        if not baixar_pdf_valido(url, path):
+            print(f"[BIS ESPECIAL] encerrando busca no {numero:02d}")
+            relatorio["proximo_bis_especial_nao_encontrado"] = nome
+            break
 
-        ok = baixar(url, path)
+        texto = extrair_texto(path)
 
-        if not ok:
+        if texto is None:
             print(
-                "[BIS ESPECIAL] "
-                f"falha no download: {nome}"
+                f"[BIS ESPECIAL] PDF ilegível ou corrompido: {nome}. "
+                "Interrompendo sem avançar estado."
             )
-
             relatorio["bis_especial"].append({
                 "nome": nome,
                 "tipo": "BIS ESPECIAL",
@@ -378,10 +312,8 @@ def processar_bis_especial(estado, relatorio):
                 "palavras": [],
                 "path": None
             })
-
             break
 
-        texto = extrair_texto(path)
         palavras = procurar_palavras(texto)
 
         relatorio["bis_especial"].append({
@@ -392,10 +324,7 @@ def processar_bis_especial(estado, relatorio):
             "path": str(path)
         })
 
-        estado[
-            "ULTIMO_BIS_ESPECIAL"
-        ] = numero
-
+        estado["ULTIMO_BIS_ESPECIAL"] = numero
         numero += 1
 
 
@@ -454,7 +383,7 @@ def montar_relatorio(relatorio):
                 linhas.append(
                     f"- {item['nome']}: "
                     "arquivo localizado, mas houve "
-                    "erro no download."
+                    "erro ao ler o PDF."
                 )
 
             elif item["palavras"]:
@@ -483,7 +412,7 @@ def montar_relatorio(relatorio):
                 linhas.append(
                     f"- {item['nome']}: "
                     "arquivo localizado, mas houve "
-                    "erro no download."
+                    "erro ao ler o PDF."
                 )
 
             elif item["palavras"]:
